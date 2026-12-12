@@ -1,0 +1,20 @@
+{
+  "name": "ObsidianCustomDemo",
+  "tree": {
+    "$className": "DataModel",
+    "ReplicatedStorage": {
+      "$className": "ReplicatedStorage",
+      "ObsidianCustom": {
+        "$className": "Folder",
+        "Library": { "$path": "Library.lua" }
+      }
+    },
+    "StarterPlayer": {
+      "$className": "StarterPlayer",
+      "StarterPlayerScripts": {
+        "$className": "StarterPlayerScripts",
+        "ObsidianDemo": { "$path": "Demo.client.luau" }
+      }
+    }
+  }
+}
