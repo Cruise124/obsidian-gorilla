@@ -263,6 +263,13 @@ local Library = {
     AnimationDurations = { General = 0.1, Window = 0.35, Tab = 0.22, Groupbox = 0.2, Dropdown = 0.18, KeyPicker = 0.15, Chevron = 0.3, Notify = 0.25 },
     LayoutEditMode = false,
     EditableLayoutEntries = {},
+    WindowTransparency = 0,
+    WindowSurfaces = setmetatable({}, { __mode = "k" }),
+    PaletteCycleEnabled = false,
+    PaletteCyclePeriod = 10,
+    PaletteCyclePhase = 0,
+    PaletteCycleTargets = { BackgroundColor = false, MainColor = false, AccentColor = true, OutlineColor = false, FontColor = false },
+    PaletteBaseColors = {},
     ShowCustomCursor = true,
     ForceCheckbox = false,
 
@@ -1339,6 +1346,8 @@ local function New(ClassName: string, Properties: { [string]: any }): any
         end)
     end
 
+    if Library.TrackWindowSurface then Library:TrackWindowSurface(Instance) end
+
     return Instance
 end
 
@@ -1893,6 +1902,81 @@ end
 local TransparencyCache = {}
 local ActiveTabTweens = setmetatable({}, { __mode = "k" })
 
+-- Appearance: panel opacity and palette cycling share the existing theme colors.
+local PaletteIndexes = { "BackgroundColor", "MainColor", "AccentColor", "OutlineColor", "FontColor" }
+
+function Library:TrackWindowSurface(Object)
+    local Main = Library.MainFrame
+    if not Main or not Object:IsA("GuiObject") then return end
+    if Object ~= Main and not Object:IsDescendantOf(Main) then return end
+    if Object ~= Main and not Object:IsA("Frame") and not Object:IsA("ScrollingFrame") and Object.Name ~= "NotificationHistory" then return end
+    if Object.BackgroundTransparency >= 1 or Library.WindowSurfaces[Object] ~= nil then return end
+    local Base = Object.BackgroundTransparency
+    Library.WindowSurfaces[Object] = Base
+    Object.BackgroundTransparency = Base + (1 - Base) * Library.WindowTransparency
+end
+
+function Library:SetWindowTransparency(Value)
+    Library.WindowTransparency = math.clamp(tonumber(Value) or 0, 0, 0.9)
+    for Object, Base in pairs(Library.WindowSurfaces) do
+        if Object.Parent then
+            local Alpha = Base + (1 - Base) * Library.WindowTransparency
+            Object.BackgroundTransparency = Alpha
+            local Cache = TransparencyCache[Object]
+            if Cache and Cache.BackgroundTransparency ~= nil then Cache.BackgroundTransparency = Alpha end
+        end
+    end
+end
+
+function Library:GetPaletteBaseColor(Index)
+    return Library.PaletteBaseColors[Index] or Library.Scheme[Index]
+end
+
+function Library:RefreshPalette()
+    for _, Index in ipairs(PaletteIndexes) do
+        local Base = Library:GetPaletteBaseColor(Index)
+        Library.PaletteBaseColors[Index] = Base
+        local Color = Base
+        if Library.PaletteCycleEnabled and Library.PaletteCycleTargets[Index] then
+            local H, S, V = Base:ToHSV()
+            Color = Color3.fromHSV((H + Library.PaletteCyclePhase) % 1, math.max(S, 0.45), math.max(V, 0.12))
+        end
+        Library.Scheme[Index] = Color
+        local Picker = Library.Options[Index]
+        -- Refresh the existing color swatch without firing its change callback.
+        if Picker and Picker.SetHSVFromRGB and Picker.Display then
+            Picker:SetHSVFromRGB(Color)
+            Picker:Display()
+        end
+    end
+    Library:UpdateColorsUsingRegistry()
+end
+
+function Library:SetPaletteBaseColor(Index, Color, DeferRefresh)
+    if not table.find(PaletteIndexes, Index) or typeof(Color) ~= "Color3" then return false end
+    Library.PaletteBaseColors[Index] = Color
+    if not DeferRefresh then Library:RefreshPalette() end
+    return true
+end
+
+function Library:SetPaletteCycleEnabled(Enabled)
+    Library.PaletteCycleEnabled = Enabled == true
+    Library:RefreshPalette()
+end
+
+function Library:SetPaletteCycleTarget(Index, Enabled)
+    if not table.find(PaletteIndexes, Index) then return false end
+    Library.PaletteCycleTargets[Index] = Enabled == true
+    Library:RefreshPalette()
+    return true
+end
+
+function Library:StepPaletteCycle(Delta)
+    if not Library.PaletteCycleEnabled or Library.Unloaded then return end
+    Library.PaletteCyclePhase = (Library.PaletteCyclePhase + math.max(Delta, 0) / math.max(Library.PaletteCyclePeriod, 0.1)) % 1
+    Library:RefreshPalette()
+end
+
 function Library:SetAnimationSpeed(Speed)
     Speed = math.clamp(tonumber(Speed) or 1, 0.25, 3)
     Library.AnimationSpeed = Speed
@@ -1955,7 +2039,18 @@ function Library:CancelLayoutDrag()
         if Index then table.remove(Library.Signals, Index) end
     end
     if Drag.Ghost then Drag.Ghost:Destroy() end
+    if Drag.Moved then Drag.Entry.SuppressClickUntil = os.clock() + 0.15 end
     Library.CantDragForced = Drag.PreviousLock
+end
+
+function Library:IsLayoutClickSuppressed(Root)
+    for _, Entry in ipairs(Library.EditableLayoutEntries) do
+        if Entry.Root == Root then
+            return (ActiveLayoutDrag and ActiveLayoutDrag.Entry == Entry and ActiveLayoutDrag.Moved)
+                or os.clock() < (Entry.SuppressClickUntil or 0)
+        end
+    end
+    return false
 end
 
 function Library:SetLayoutEditMode(Enabled)
@@ -1966,7 +2061,7 @@ function Library:SetLayoutEditMode(Enabled)
             Entry.InitialParent, Entry.InitialOrder = Entry.Root.Parent, Entry.Root.LayoutOrder
             Entry.BaselineCaptured = true
         end
-        if Entry.Grip then Entry.Grip.Visible = Library.LayoutEditMode end
+        if Entry.Tooltip then Entry.Tooltip.Disabled = not Library.LayoutEditMode end
     end
 end
 
@@ -1991,37 +2086,31 @@ function Library:ResetLayout()
     end
 end
 
-local function RegisterEditableLayout(Root, HandleParent, Kind, Name, Parents, Position)
+local function RegisterEditableLayout(Root, HandleParent, Kind, Name, Parents, HeaderHeight)
     LayoutEntrySequence += 1
     local Entry = { Root = Root, Kind = Kind, Name = Name or Kind, Parents = Parents, Sequence = LayoutEntrySequence }
     table.insert(Library.EditableLayoutEntries, Entry)
     if Library.LayoutEditMode then
         Entry.InitialParent, Entry.InitialOrder, Entry.BaselineCaptured = Root.Parent, Root.LayoutOrder, true
     end
-    local Grip = New("TextButton", {
-        Name = "LayoutDragHandle", Text = "::", TextSize = 14,
-        BackgroundColor3 = "MainColor", BackgroundTransparency = 0.15,
-        AnchorPoint = Vector2.new(1, 0), Position = Position or UDim2.new(1, -28, 0, 4),
-        Size = UDim2.fromOffset(18, 24), Visible = Library.LayoutEditMode,
-        ZIndex = HandleParent.ZIndex + 20, Parent = HandleParent,
-    })
-    Entry.Grip = Grip
-    New("UICorner", { CornerRadius = UDim.new(0, 4), Parent = Grip })
-    Library:AddTooltip("Drag to reorder: " .. Entry.Name, nil, Grip)
+    Entry.Handle = HandleParent
+    HandleParent.Active = true
+    Entry.Tooltip = Library:AddTooltip("Drag to reorder: " .. Entry.Name, nil, HandleParent)
+    if Entry.Tooltip then Entry.Tooltip.Disabled = not Library.LayoutEditMode end
 
-    local Began = Library:GiveSignal(Grip.InputBegan:Connect(function(Input)
+    local Began = Library:GiveSignal(HandleParent.InputBegan:Connect(function(Input)
         if not Library.LayoutEditMode or not IsClickInput(Input) then return end
+        if Kind == "Group" then
+            local Height = if typeof(HeaderHeight) == "number" then HeaderHeight * Library.DPIScale else HandleParent.AbsoluteSize.Y
+            if Input.Position.Y > HandleParent.AbsolutePosition.Y + Height then return end
+            -- Leave the collapse button/right edge free for ordinary clicks.
+            if Input.Position.X >= HandleParent.AbsolutePosition.X + HandleParent.AbsoluteSize.X - 28 * Library.DPIScale then return end
+        end
         Library:CancelLayoutDrag()
         local Start = Vector2.new(Input.Position.X, Input.Position.Y)
         local Drag = { Entry = Entry, Position = Start, Moved = false, Connections = {}, PreviousLock = Library.CantDragForced }
         ActiveLayoutDrag = Drag
         Library.CantDragForced = true
-        Drag.Ghost = New("TextLabel", {
-            Text = Entry.Name, RichText = false, TextSize = 13, TextTruncate = Enum.TextTruncate.AtEnd,
-            BackgroundColor3 = "MainColor", BackgroundTransparency = 0.1,
-            Position = UDim2.fromOffset(Start.X + 12, Start.Y + 12), Size = UDim2.fromOffset(180, 28),
-            ZIndex = 3000, Parent = ScreenGui,
-        })
         local function Listen(Signal, Callback)
             local Connection = Library:GiveSignal(Signal:Connect(Callback))
             table.insert(Drag.Connections, Connection)
@@ -2035,8 +2124,15 @@ local function RegisterEditableLayout(Root, HandleParent, Kind, Name, Parents, P
                 if MoveInput ~= Input then return end
             elseif MoveInput.UserInputType ~= Enum.UserInputType.MouseMovement then return end
             Drag.Position = Vector2.new(MoveInput.Position.X, MoveInput.Position.Y)
-            Drag.Moved = Drag.Moved or (Drag.Position - Start).Magnitude >= 4
-            Drag.Ghost.Position = UDim2.fromOffset(Drag.Position.X + 12, Drag.Position.Y + 12)
+            Drag.Moved = Drag.Moved or (Drag.Position - Start).Magnitude >= 6
+            if Drag.Moved and not Drag.Ghost then
+                Drag.Ghost = New("TextLabel", {
+                    Text = Entry.Name, RichText = false, TextSize = 13, TextTruncate = Enum.TextTruncate.AtEnd,
+                    BackgroundColor3 = "MainColor", BackgroundTransparency = 0.1,
+                    Size = UDim2.fromOffset(180, 28), ZIndex = 3000, Parent = ScreenGui,
+                })
+            end
+            if Drag.Ghost then Drag.Ghost.Position = UDim2.fromOffset(Drag.Position.X + 12, Drag.Position.Y + 12) end
         end)
         Listen(Input.Changed, function()
             if ActiveLayoutDrag ~= Drag then return end
@@ -2063,6 +2159,7 @@ local function RegisterEditableLayout(Root, HandleParent, Kind, Name, Parents, P
     Root.Destroying:Once(function()
         if ActiveLayoutDrag and ActiveLayoutDrag.Entry == Entry then Library:CancelLayoutDrag() end
         Began:Disconnect()
+        if Entry.Tooltip and Entry.Tooltip.Destroy then Entry.Tooltip:Destroy() end
         local SignalIndex = table.find(Library.Signals, Began)
         if SignalIndex then table.remove(Library.Signals, SignalIndex) end
         local Index = table.find(Library.EditableLayoutEntries, Entry)
@@ -9116,26 +9213,15 @@ function Library:SetFont(FontFace)
     Library:UpdateColorsUsingRegistry()
 end
 
-function Library:EnableBackgroundImage(Enable: boolean)
-    assert(typeof(Enable) == "boolean", "Expected boolean for Enable, got: " .. typeof(Enable))
-
-    Library.Scheme.BackgroundImageEnabled = Enable
-    if Library.Window then
-        Library.Window:EnableBackgroundImage(Enable)
-    end
-
-    Library:UpdateColorsUsingRegistry()
+function Library:EnableBackgroundImage(_Enable)
+    Library.Scheme.BackgroundImageEnabled = false
+    return false
 end
 
-function Library:SetBackgroundImage(Image: string | number)
-    assert(typeof(Image) == "string" or typeof(Image) == "number", "Expected string/number got " .. typeof(Image))
-    
-    Library.Scheme.BackgroundImage = Image
-    if Library.Window then
-        Library.Window:SetBackgroundImage(Image)
-    end
-
-    Library:UpdateColorsUsingRegistry()
+function Library:SetBackgroundImage(_Image)
+    Library.Scheme.BackgroundImage = ""
+    Library.Scheme.BackgroundImageEnabled = false
+    return false
 end
 
 function Library:SetGlow(Glow: boolean)
@@ -9427,7 +9513,7 @@ local function CreateInterfaceSettingsUI(Window, TopBar, SearchBox)
     Library.InterfaceSettingsButton = Button
     table.insert(Library.Corners, New("UICorner", { CornerRadius = UDim.new(0, 8), Parent = Button }))
     New("UIStroke", { Color = "OutlineColor", Parent = Button })
-    Library:AddTooltip("Interface settings: animations and layout", nil, Button)
+    Library:AddTooltip("Interface settings: appearance, animations and layout", nil, Button)
     local Icon = Library:GetIcon("settings")
     if Icon and Icon.Url then
         Button.Text = ""
@@ -9443,7 +9529,34 @@ local function CreateInterfaceSettingsUI(Window, TopBar, SearchBox)
         if not SettingsTab or SettingsTab.Destroyed then
             local Name, Index = "Interface", 1
             while Library.Tabs[Name] do Index += 1 Name = "Interface " .. Index end
-            SettingsTab = Window:AddTab({ Name = Name, Icon = "settings", Description = "Animations and layout" })
+            SettingsTab = Window:AddTab({ Name = Name, Icon = "settings", Description = "Appearance, animations and layout" })
+            local AppearanceGroup = SettingsTab:AddLeftGroupbox("Appearance")
+            AppearanceGroup:AddSlider("ObsidianUI_Transparency", {
+                Text = "Panel transparency", Default = Library.WindowTransparency * 100,
+                Min = 0, Max = 90, Rounding = 0, Suffix = "%",
+                Callback = function(Value) Library:SetWindowTransparency(Value / 100) end,
+            })
+            AppearanceGroup:AddCheckbox("ObsidianUI_PaletteCycle", {
+                Text = "Color cycling", Default = Library.PaletteCycleEnabled,
+                Callback = function(Value) Library:SetPaletteCycleEnabled(Value) end,
+            })
+            AppearanceGroup:AddSlider("ObsidianUI_PalettePeriod", {
+                Text = "Color cycle duration", Default = Library.PaletteCyclePeriod,
+                Min = 2, Max = 60, Rounding = 1, Suffix = "s",
+                Callback = function(Value) Library.PaletteCyclePeriod = Value end,
+            })
+            local PaletteGroup = SettingsTab:AddRightGroupbox("Animated palette colors")
+            for _, Entry in ipairs({
+                { "BackgroundColor", "Background Color" }, { "MainColor", "Main Color" },
+                { "AccentColor", "Accent Color" }, { "OutlineColor", "Outline Color" }, { "FontColor", "Font Color" },
+            }) do
+                local Key = Entry[1]
+                PaletteGroup:AddCheckbox("ObsidianUI_Cycle_" .. Key, {
+                    Text = Entry[2], Default = Library.PaletteCycleTargets[Key],
+                    Callback = function(Value) Library:SetPaletteCycleTarget(Key, Value) end,
+                })
+            end
+            PaletteGroup:AddLabel("Uses your theme palette. Turn cycling off to restore the colors selected in the color pickers.", true)
             local AnimationGroup = SettingsTab:AddLeftGroupbox("Animations")
             for _, Entry in ipairs({
                 { "ToggleWindow", "Window open / close" }, { "TabSwitch", "Tab transitions" },
@@ -9475,7 +9588,7 @@ local function CreateInterfaceSettingsUI(Window, TopBar, SearchBox)
                 Text = "Edit layout", Default = Library.LayoutEditMode,
                 Callback = function(Value) Library:SetLayoutEditMode(Value) end,
             })
-            LayoutGroup:AddLabel("Drag the :: handles to reorder tabs and groups. Groups can move between columns of the same tab.", true)
+            LayoutGroup:AddLabel("Drag a tab or group title to reorder it. Short clicks still switch tabs. Groups can move between columns of the same tab.", true)
             LayoutGroup:AddButton("Reset layout", function() Library:ResetLayout() end)
             LayoutGroup:AddLabel("Layout changes apply to this session.", true)
             local HistoryGroup = SettingsTab:AddRightGroupbox("Notification history")
@@ -9901,7 +10014,6 @@ function Library:CreateWindow(WindowInfo)
     local ResizeButton
     local Tabs
     local Container
-    local BackgroundImage
     local BottomBackground
     local FooterLabel
     local TopBar
@@ -9927,6 +10039,8 @@ function Library:CreateWindow(WindowInfo)
             Visible = false,
             Parent = ScreenGui,
         })
+        Library.MainFrame = MainFrame
+        Library:TrackWindowSurface(MainFrame)
         table.insert(
             Library.Corners,
             New("UICorner", {
@@ -9965,29 +10079,6 @@ function Library:CreateWindow(WindowInfo)
             Parent = MainFrame,
             ZIndex = 2
         })
-
-        local BackgroundIcon = Library:GetCustomIcon(WindowInfo.BackgroundImage)
-        BackgroundImage = New("ImageLabel", {
-            Image = BackgroundIcon and BackgroundIcon.Url or "",
-            ImageRectOffset = BackgroundIcon and BackgroundIcon.ImageRectOffset or Vector2.zero,
-            ImageRectSize = BackgroundIcon and BackgroundIcon.ImageRectSize or Vector2.zero,
-            Position = UDim2.fromScale(0, 0),
-            Size = UDim2.fromScale(1, 1),
-            ScaleType = Enum.ScaleType.Stretch,
-            ZIndex = 999,
-            BackgroundTransparency = 1,
-            ImageTransparency = 0.75,
-            Visible = BackgroundIcon ~= nil,
-            Parent = MainFrame,
-        })
-
-        table.insert(
-            Library.Corners,
-            New("UICorner", {
-                CornerRadius = UDim.new(0, WindowInfo.CornerRadius),
-                Parent = BackgroundImage,
-            })
-        )
 
         if WindowInfo.Center then
             MainFrame.Position = UDim2.new(0.5, -MainFrame.Size.X.Offset / 2, 0.5, -MainFrame.Size.Y.Offset / 2)
@@ -10302,69 +10393,16 @@ function Library:CreateWindow(WindowInfo)
         WindowInfo.Title = Title
     end
 
-    function Window:EnableBackgroundImage(State: boolean)
-        BackgroundImage.Visible = State
-        WindowInfo.BackgroundImageEnabled = State
+    -- Compatibility with old themes; image backgrounds are removed.
+    function Window:EnableBackgroundImage(_State)
+        WindowInfo.BackgroundImageEnabled = false
+        return false
     end
 
-    function Window:SetBackgroundImage(Image: string)
-        local ValidIcon = false
-
-        if typeof(Image) == "string" then
-            local BackgroundIcon = Library:GetCustomIcon(Image)
-
-            if BackgroundIcon then
-                ValidIcon = true
-
-                BackgroundImage.Image = BackgroundIcon.Url
-                BackgroundImage.ImageRectOffset = BackgroundIcon.ImageRectOffset
-                BackgroundImage.ImageRectSize = BackgroundIcon.ImageRectSize
-                BackgroundImage.Visible = true
-            elseif Image:match("http://") or Image:match("https://") then
-                local RawFileName = Image:match("(.+)%..+$")
-                local _, Domain = Image:match("^(https?://)([^/]+)"); 
-
-                if RawFileName and Domain then
-                    local Extention = string.sub(Image, #RawFileName + 1, #Image)
-                    local FileNamePos = RawFileName:gsub("\\", "/"):find("/[^/]*$")
-                    local FileName = FileNamePos and Image:sub(FileNamePos + 1) or nil
-
-                    if FileName then
-                        ValidIcon = true
-
-                        local AssetName = Domain .. FileName
-                        if #AssetName > 255 then
-                            local NewLength = 255 - #Domain - #Extention
-                            if NewLength < 0 then
-                                AssetName = Domain .. Extention
-                            else
-                                AssetName = Domain .. string.sub(FileName:sub(1, #FileName - #Extention), 1, NewLength) .. Extention
-                            end
-                        end
-
-                        if CustomImageManagerAssets[FileName] == nil then
-                            CustomImageManager.AddAsset(FileName, 0, Image)
-                        else
-                            CustomImageManager.DownloadAsset(FileName, true)
-                        end
-
-                        BackgroundImage.Image = CustomImageManager.GetAsset(FileName)
-                        BackgroundImage.ImageRectOffset = Vector2.zero
-                        BackgroundImage.ImageRectSize = Vector2.zero
-                        BackgroundImage.Visible = true
-                    end
-                end
-            end
-        end
-
-        if not ValidIcon then
-            BackgroundImage.Image = ""
-            BackgroundImage.ImageRectOffset = Vector2.zero
-            BackgroundImage.ImageRectSize = Vector2.zero
-            BackgroundImage.Visible = false
-        end
-    
-        WindowInfo.BackgroundImage = Image
+    function Window:SetBackgroundImage(_Image)
+        WindowInfo.BackgroundImage = ""
+        WindowInfo.BackgroundImageEnabled = false
+        return false
     end
 
     function Window:SetGlow(State: boolean)
@@ -11266,7 +11304,9 @@ function Library:CreateWindow(WindowInfo)
                         Library:AddTooltip(Name, Name, Button)
                     end
                 end)
-                Button.MouseButton1Click:Connect(Tab.Show)
+                Button.MouseButton1Click:Connect(function()
+                    if not Library:IsLayoutClickSuppressed(BoxHolder) then Tab:Show() end
+                end)
 
                 setmetatable(Tab, BaseGroupbox)
 
@@ -11307,7 +11347,7 @@ function Library:CreateWindow(WindowInfo)
             end
 
             if ParentObj.Type ~= "Groupbox" then
-                RegisterEditableLayout(BoxHolder, TabboxHolder, "Group", Info.Name or "Tabbox", { TabLeft, TabRight }, UDim2.new(1, -3, 0, 4))
+                RegisterEditableLayout(BoxHolder, TabboxHolder, "Group", Info.Name or "Tabbox", { TabLeft, TabRight }, 34)
             end
 
             return Tabbox
@@ -11843,10 +11883,12 @@ function Library:CreateWindow(WindowInfo)
         TabButton.MouseLeave:Connect(function()
             Tab:Hover(false)
         end)
-        TabButton.MouseButton1Click:Connect(Tab.Show)
+        TabButton.MouseButton1Click:Connect(function()
+            if not Library:IsLayoutClickSuppressed(TabButton) then Tab:Show() end
+        end)
 
         Library.Tabs[Name] = Tab
-        RegisterEditableLayout(TabButton, TabButton, "Tab", Name, { Tabs }, UDim2.new(1, -2, 0, 8))
+        RegisterEditableLayout(TabButton, TabButton, "Tab", Name, { Tabs })
 
         return Tab
     end
@@ -12141,13 +12183,15 @@ function Library:CreateWindow(WindowInfo)
         TabButton.MouseLeave:Connect(function()
             Tab:Hover(false)
         end)
-        TabButton.MouseButton1Click:Connect(Tab.Show)
+        TabButton.MouseButton1Click:Connect(function()
+            if not Library:IsLayoutClickSuppressed(TabButton) then Tab:Show() end
+        end)
 
         Tab.Container = TabContainer
         setmetatable(Tab, BaseGroupbox)
 
         Library.Tabs[Name] = Tab
-        RegisterEditableLayout(TabButton, TabButton, "Tab", Name, { Tabs }, UDim2.new(1, -2, 0, 8))
+        RegisterEditableLayout(TabButton, TabButton, "Tab", Name, { Tabs })
 
         return Tab
     end
@@ -12903,6 +12947,14 @@ function Library:CreateWindow(WindowInfo)
     end))
 
     Library.Window = Window
+    if not Library.PaletteCycleConnection then
+        local Elapsed = 0
+        Library.PaletteCycleConnection = Library:GiveSignal(RunService.Heartbeat:Connect(function(Delta)
+            if not Library.PaletteCycleEnabled or not Library.Toggled or Library.Unloaded then Elapsed = 0 return end
+            Elapsed += Delta
+            if Elapsed >= 1 / 30 then Library:StepPaletteCycle(Elapsed) Elapsed = 0 end
+        end))
+    end
     CreateInterfaceSettingsUI(Window, TopBar, SearchBox)
     return Window
 end
@@ -14177,6 +14229,11 @@ function Library:Unload()
     table.clear(Library.KeybindToggles)
     table.clear(Library.DependencyBoxes)
     table.clear(Library.EditableLayoutEntries)
+    table.clear(Library.WindowSurfaces)
+    table.clear(Library.PaletteBaseColors)
+    Library.PaletteCycleConnection = nil
+    Library.PaletteCycleEnabled = false
+    Library.MainFrame = nil
     Library.InterfaceSettingsButton = nil
 
     table.clear(TransparencyCache)
