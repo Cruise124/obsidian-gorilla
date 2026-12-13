@@ -256,9 +256,13 @@ local Library = {
 
     NotifyOnError = false,
     NotificationHistory = {},
-    NotificationHistoryLimit = 100,
+    NotificationHistoryLimit = 50,
     NotificationHistoryUnread = 0,
     NotificationHistoryOpen = false,
+    AnimationSpeed = 1,
+    AnimationDurations = { General = 0.1, Window = 0.35, Tab = 0.22, Groupbox = 0.2, Dropdown = 0.18, KeyPicker = 0.15, Chevron = 0.3, Notify = 0.25 },
+    LayoutEditMode = false,
+    EditableLayoutEntries = {},
     ShowCustomCursor = true,
     ForceCheckbox = false,
 
@@ -1662,7 +1666,7 @@ function PositionDraggable(UI: GuiObject, StartPos: UDim2?)
     UI.Position = GetNonOverlappingPosition(UI, StartPos)
 end
 
-function Library:MakeDraggable(UI: GuiObject, DragFrame: GuiObject, IgnoreToggled: boolean?, IsMainWindow: boolean?)
+function Library:MakeDraggable(UI: GuiObject, DragFrame: GuiObject, IgnoreToggled: boolean?, IsMainWindow: boolean?, InputScale: (() -> number)?)
     local StartPos
     local FramePos
     local Dragging = false
@@ -1689,6 +1693,10 @@ function Library:MakeDraggable(UI: GuiObject, DragFrame: GuiObject, IgnoreToggle
 
         if IsMainWindow and Library.NotificationHistoryButton
             and Library:MouseIsOverFrame(Library.NotificationHistoryButton, Vector2.new(Input.Position.X, Input.Position.Y)) then
+            return
+        end
+        if IsMainWindow and Library.InterfaceSettingsButton
+            and Library:MouseIsOverFrame(Library.InterfaceSettingsButton, Vector2.new(Input.Position.X, Input.Position.Y)) then
             return
         end
 
@@ -1722,7 +1730,7 @@ function Library:MakeDraggable(UI: GuiObject, DragFrame: GuiObject, IgnoreToggle
                 return
             end
 
-            local Delta = MoveInput.Position - StartPos
+            local Delta = (MoveInput.Position - StartPos) / (InputScale and math.max(InputScale(), 0.01) or 1)
             UI.Position = UDim2.new(
                 FramePos.X.Scale, 
                 FramePos.X.Offset + Delta.X, 
@@ -1748,7 +1756,7 @@ function Library:MakeDraggable(UI: GuiObject, DragFrame: GuiObject, IgnoreToggle
     end)
 end
 
-function Library:MakeResizable(UI: GuiObject, DragFrame: GuiObject, Callback: () -> ()?)
+function Library:MakeResizable(UI: GuiObject, DragFrame: GuiObject, Callback: () -> ()?, MinimumSize: Vector2?, InputScale: (() -> number)?)
     local StartPos
     local FrameSize
     local Dragging = false
@@ -1798,12 +1806,13 @@ function Library:MakeResizable(UI: GuiObject, DragFrame: GuiObject, Callback: ()
                 return
             end
 
-            local Delta = MoveInput.Position - StartPos
+            local Delta = (MoveInput.Position - StartPos) / (InputScale and math.max(InputScale(), 0.01) or 1)
+            local Minimum = MinimumSize or Library.MinSize
             UI.Size = UDim2.new(
                 FrameSize.X.Scale,
-                math.clamp(FrameSize.X.Offset + Delta.X, Library.MinSize.X, math.huge),
+                math.clamp(FrameSize.X.Offset + Delta.X, Minimum.X, math.huge),
                 FrameSize.Y.Scale,
-                math.clamp(FrameSize.Y.Offset + Delta.Y, Library.MinSize.Y, math.huge)
+                math.clamp(FrameSize.Y.Offset + Delta.Y, Minimum.Y, math.huge)
             )
             if Callback then
                 Library:SafeCallback(Callback)
@@ -1883,6 +1892,184 @@ end
 --// Animations \\--
 local TransparencyCache = {}
 local ActiveTabTweens = setmetatable({}, { __mode = "k" })
+
+function Library:SetAnimationSpeed(Speed)
+    Speed = math.clamp(tonumber(Speed) or 1, 0.25, 3)
+    Library.AnimationSpeed = Speed
+    local D = Library.AnimationDurations
+    local function Timing(Duration, Style)
+        return TweenInfo.new(Duration / Speed, Style or Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+    end
+    Library.TweenInfo = Timing(D.General)
+    Library.WindowAnimationInfo = Timing(D.Window)
+    Library.TabTransitionInfo = Timing(D.Tab)
+    Library.GroupboxTweenInfo = Timing(D.Groupbox)
+    Library.DropdownTransitionInfo = Timing(D.Dropdown)
+    Library.KeyPickerTransitionInfo = Timing(D.KeyPicker)
+    Library.RotatingChevronTweenInfo = Timing(D.Chevron, Enum.EasingStyle.Back)
+    Library.NotifyTweenInfo = Timing(D.Notify)
+end
+
+-- Layout editing model. Moving groups is restricted to their own tab's columns.
+local LayoutEntrySequence = 0
+local ActiveLayoutDrag
+
+local function LayoutSiblings(Parent, Kind, Exclude)
+    local Result = {}
+    for _, Entry in ipairs(Library.EditableLayoutEntries) do
+        if Entry ~= Exclude and Entry.Kind == Kind and Entry.Root.Parent == Parent then
+            table.insert(Result, Entry)
+        end
+    end
+    table.sort(Result, function(A, B)
+        if A.Root.LayoutOrder == B.Root.LayoutOrder then return A.Sequence < B.Sequence end
+        return A.Root.LayoutOrder < B.Root.LayoutOrder
+    end)
+    return Result
+end
+
+function Library:MoveLayoutEntry(Entry, Parent, Before)
+    if not table.find(Library.EditableLayoutEntries, Entry) or not Entry.Root.Parent then return false end
+    if not table.find(Entry.Parents, Parent) or not Parent.Parent then return false end
+    if Before and (not table.find(Library.EditableLayoutEntries, Before) or Before == Entry or Before.Root.Parent ~= Parent or Before.Kind ~= Entry.Kind) then return false end
+    local Siblings = LayoutSiblings(Parent, Entry.Kind, Entry)
+    local Index = Before and table.find(Siblings, Before) or #Siblings + 1
+    if not Index then return false end
+    local OldParent = Entry.Root.Parent
+    Entry.Root.Parent = Parent
+    table.insert(Siblings, Index, Entry)
+    for Order, Sibling in ipairs(Siblings) do Sibling.Root.LayoutOrder = Order * 10 end
+    if OldParent ~= Parent then
+        for Order, Sibling in ipairs(LayoutSiblings(OldParent, Entry.Kind)) do Sibling.Root.LayoutOrder = Order * 10 end
+    end
+    return true
+end
+
+function Library:CancelLayoutDrag()
+    local Drag = ActiveLayoutDrag
+    if not Drag then return end
+    ActiveLayoutDrag = nil
+    for _, Connection in ipairs(Drag.Connections) do
+        Connection:Disconnect()
+        local Index = table.find(Library.Signals, Connection)
+        if Index then table.remove(Library.Signals, Index) end
+    end
+    if Drag.Ghost then Drag.Ghost:Destroy() end
+    Library.CantDragForced = Drag.PreviousLock
+end
+
+function Library:SetLayoutEditMode(Enabled)
+    Library:CancelLayoutDrag()
+    Library.LayoutEditMode = Enabled == true
+    for _, Entry in ipairs(Library.EditableLayoutEntries) do
+        if Library.LayoutEditMode and not Entry.BaselineCaptured then
+            Entry.InitialParent, Entry.InitialOrder = Entry.Root.Parent, Entry.Root.LayoutOrder
+            Entry.BaselineCaptured = true
+        end
+        if Entry.Grip then Entry.Grip.Visible = Library.LayoutEditMode end
+    end
+end
+
+function Library:ResetLayout()
+    Library:CancelLayoutDrag()
+    local Parents = {}
+    for _, Entry in ipairs(Library.EditableLayoutEntries) do
+        if Entry.BaselineCaptured and Entry.Root.Parent and Entry.InitialParent.Parent then
+            Entry.Root.Parent = Entry.InitialParent
+            Parents[Entry.InitialParent] = Parents[Entry.InitialParent] or {}
+            table.insert(Parents[Entry.InitialParent], Entry)
+        end
+    end
+    -- Original groups often all have LayoutOrder=0; explicit ranks also restore
+    -- their order after reparenting, independent of Instance insertion order.
+    for _, Entries in pairs(Parents) do
+        table.sort(Entries, function(A, B)
+            if A.InitialOrder == B.InitialOrder then return A.Sequence < B.Sequence end
+            return A.InitialOrder < B.InitialOrder
+        end)
+        for Index, Entry in ipairs(Entries) do Entry.Root.LayoutOrder = Index * 10 end
+    end
+end
+
+local function RegisterEditableLayout(Root, HandleParent, Kind, Name, Parents, Position)
+    LayoutEntrySequence += 1
+    local Entry = { Root = Root, Kind = Kind, Name = Name or Kind, Parents = Parents, Sequence = LayoutEntrySequence }
+    table.insert(Library.EditableLayoutEntries, Entry)
+    if Library.LayoutEditMode then
+        Entry.InitialParent, Entry.InitialOrder, Entry.BaselineCaptured = Root.Parent, Root.LayoutOrder, true
+    end
+    local Grip = New("TextButton", {
+        Name = "LayoutDragHandle", Text = "::", TextSize = 14,
+        BackgroundColor3 = "MainColor", BackgroundTransparency = 0.15,
+        AnchorPoint = Vector2.new(1, 0), Position = Position or UDim2.new(1, -28, 0, 4),
+        Size = UDim2.fromOffset(18, 24), Visible = Library.LayoutEditMode,
+        ZIndex = HandleParent.ZIndex + 20, Parent = HandleParent,
+    })
+    Entry.Grip = Grip
+    New("UICorner", { CornerRadius = UDim.new(0, 4), Parent = Grip })
+    Library:AddTooltip("Drag to reorder: " .. Entry.Name, nil, Grip)
+
+    local Began = Library:GiveSignal(Grip.InputBegan:Connect(function(Input)
+        if not Library.LayoutEditMode or not IsClickInput(Input) then return end
+        Library:CancelLayoutDrag()
+        local Start = Vector2.new(Input.Position.X, Input.Position.Y)
+        local Drag = { Entry = Entry, Position = Start, Moved = false, Connections = {}, PreviousLock = Library.CantDragForced }
+        ActiveLayoutDrag = Drag
+        Library.CantDragForced = true
+        Drag.Ghost = New("TextLabel", {
+            Text = Entry.Name, RichText = false, TextSize = 13, TextTruncate = Enum.TextTruncate.AtEnd,
+            BackgroundColor3 = "MainColor", BackgroundTransparency = 0.1,
+            Position = UDim2.fromOffset(Start.X + 12, Start.Y + 12), Size = UDim2.fromOffset(180, 28),
+            ZIndex = 3000, Parent = ScreenGui,
+        })
+        local function Listen(Signal, Callback)
+            local Connection = Library:GiveSignal(Signal:Connect(Callback))
+            table.insert(Drag.Connections, Connection)
+        end
+        Listen(UserInputService.InputChanged, function(MoveInput)
+            if ActiveLayoutDrag ~= Drag then return end
+            if not Library.LayoutEditMode or Library.Unloaded or not Library.Toggled or not Root.Parent then
+                Library:CancelLayoutDrag() return
+            end
+            if Input.UserInputType == Enum.UserInputType.Touch then
+                if MoveInput ~= Input then return end
+            elseif MoveInput.UserInputType ~= Enum.UserInputType.MouseMovement then return end
+            Drag.Position = Vector2.new(MoveInput.Position.X, MoveInput.Position.Y)
+            Drag.Moved = Drag.Moved or (Drag.Position - Start).Magnitude >= 4
+            Drag.Ghost.Position = UDim2.fromOffset(Drag.Position.X + 12, Drag.Position.Y + 12)
+        end)
+        Listen(Input.Changed, function()
+            if ActiveLayoutDrag ~= Drag then return end
+            local State = Input.UserInputState
+            if State ~= Enum.UserInputState.End and State ~= Enum.UserInputState.Cancel then return end
+            if State == Enum.UserInputState.End and Drag.Moved and Library.LayoutEditMode then
+                for _, Parent in ipairs(Parents) do
+                    if Parent.Parent and Library:MouseIsOverFrame(Parent, Drag.Position) then
+                        local Before
+                        for _, Sibling in ipairs(LayoutSiblings(Parent, Kind, Entry)) do
+                            if Sibling.Root.Visible and Drag.Position.Y < Sibling.Root.AbsolutePosition.Y + Sibling.Root.AbsoluteSize.Y * 0.5 then
+                                Before = Sibling break
+                            end
+                        end
+                        Library:MoveLayoutEntry(Entry, Parent, Before)
+                        break
+                    end
+                end
+            end
+            Library:CancelLayoutDrag()
+        end)
+        Listen(UserInputService.WindowFocusReleased, function() Library:CancelLayoutDrag() end)
+    end))
+    Root.Destroying:Once(function()
+        if ActiveLayoutDrag and ActiveLayoutDrag.Entry == Entry then Library:CancelLayoutDrag() end
+        Began:Disconnect()
+        local SignalIndex = table.find(Library.Signals, Began)
+        if SignalIndex then table.remove(Library.Signals, SignalIndex) end
+        local Index = table.find(Library.EditableLayoutEntries, Entry)
+        if Index then table.remove(Library.EditableLayoutEntries, Index) end
+    end)
+    return Entry
+end
 
 function Library:PlayTabAnimation(TabCanvas: CanvasGroup, Showing: boolean, OnComplete: (() -> ())?)
     if not TabCanvas then
@@ -9010,7 +9197,7 @@ end
 -- Notification history stores text snapshots, independently of popup lifetime.
 local NotificationHistoryChanged = Instance.new("BindableEvent")
 local NotificationHistoryNextId = 0
-local NotificationHistoryButtonSpace = 40
+local NotificationHistoryButtonSpace = 80
 
 local function RecordNotificationHistory(Data)
     if Library.Unloaded then return end
@@ -9022,12 +9209,13 @@ local function RecordNotificationHistory(Data)
         Title = Data.Title or "Notification",
         Description = Data.Description or "",
     }
-    table.insert(Library.NotificationHistory, Entry)
-
-    local Limit = math.clamp(math.floor(tonumber(Library.NotificationHistoryLimit) or 100), 1, 500)
-    while #Library.NotificationHistory > Limit do
-        table.remove(Library.NotificationHistory, 1)
+    local Limit = math.clamp(math.floor(tonumber(Library.NotificationHistoryLimit) or 50), 1, 500)
+    -- Keep one batch of up to 50. The following notification starts a new batch.
+    if #Library.NotificationHistory >= Limit then
+        table.clear(Library.NotificationHistory)
+        Library.NotificationHistoryUnread = 0
     end
+    table.insert(Library.NotificationHistory, Entry)
 
     if not Library.NotificationHistoryOpen then
         Library.NotificationHistoryUnread = math.min(Library.NotificationHistoryUnread + 1, Limit)
@@ -9101,23 +9289,18 @@ local function CreateNotificationHistoryUI(MainFrame, TopBar)
 
     local Panel = New("TextButton", {
         Name = "NotificationHistory", Text = "", Active = true,
-        BackgroundColor3 = "BackgroundColor", AnchorPoint = Vector2.new(1, 0),
-        Position = UDim2.new(1, -8, 0, 50), Size = UDim2.new(1, -16, 1, -78),
+        BackgroundColor3 = "BackgroundColor", AnchorPoint = Vector2.zero,
+        Position = UDim2.new(1, -368, 0, 50), Size = UDim2.fromOffset(360, 340),
         Visible = false, ClipsDescendants = true, ZIndex = 1010, Parent = MainFrame,
     })
     Round(Panel, 9)
-    New("UISizeConstraint", { MaxSize = Vector2.new(420, 420), Parent = Panel })
+    New("UISizeConstraint", { MinSize = Vector2.new(240, 160), Parent = Panel })
     New("UIStroke", { Color = "OutlineColor", Parent = Panel })
 
     local Title = New("TextLabel", {
-        BackgroundTransparency = 1, Text = "Notifications", TextSize = 14,
+        BackgroundTransparency = 1, Text = "Notifications", TextSize = 14, Active = true,
         TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd,
-        Position = UDim2.fromOffset(12, 0), Size = UDim2.new(1, -112, 0, 40),
-        ZIndex = 1011, Parent = Panel,
-    })
-    local Clear = New("TextButton", {
-        BackgroundTransparency = 1, Text = "Clear", TextSize = 13,
-        Position = UDim2.new(1, -94, 0, 0), Size = UDim2.fromOffset(54, 40),
+        Position = UDim2.fromOffset(12, 0), Size = UDim2.new(1, -54, 0, 40),
         ZIndex = 1011, Parent = Panel,
     })
     local Close = New("TextButton", {
@@ -9129,7 +9312,7 @@ local function CreateNotificationHistoryUI(MainFrame, TopBar)
         BackgroundTransparency = 1, CanvasSize = UDim2.fromOffset(0, 0),
         AutomaticCanvasSize = Enum.AutomaticSize.Y, ScrollBarThickness = 4,
         ScrollBarImageColor3 = "AccentColor", ScrollingDirection = Enum.ScrollingDirection.Y,
-        Position = UDim2.fromOffset(8, 42), Size = UDim2.new(1, -16, 1, -50),
+        Position = UDim2.fromOffset(8, 42), Size = UDim2.new(1, -16, 1, -66),
         ZIndex = 1011, Parent = Panel,
     })
     New("UIListLayout", { Padding = UDim.new(0, 6), Parent = List })
@@ -9138,6 +9321,17 @@ local function CreateNotificationHistoryUI(MainFrame, TopBar)
         TextWrapped = true, Size = UDim2.new(1, -10, 0, 40),
         ZIndex = 1012, Parent = List,
     })
+    local ResizeHandle = New("TextButton", {
+        Name = "HistoryResizeHandle", Text = "/", TextSize = 18,
+        BackgroundTransparency = 1, AnchorPoint = Vector2.new(1, 1),
+        Position = UDim2.new(1, -3, 1, -3), Size = UDim2.fromOffset(20, 20),
+        ZIndex = 1014, Parent = Panel,
+    })
+    local function HistoryInputScale() return Library.DPIScale end
+    Library:MakeDraggable(Panel, Title, true, false, HistoryInputScale)
+    Library:MakeResizable(Panel, ResizeHandle, nil, Vector2.new(240, 160), HistoryInputScale)
+    Library:AddTooltip("Drag to move history", nil, Title)
+    Library:AddTooltip("Drag to resize history", nil, ResizeHandle)
     local Rows = {}
     local function RenderList()
         for _, Row in ipairs(Rows) do
@@ -9182,7 +9376,7 @@ local function CreateNotificationHistoryUI(MainFrame, TopBar)
         local Unread = Library.NotificationHistoryUnread
         Badge.Visible = Unread > 0
         Badge.Text = if Unread > 99 then "99+" else tostring(Unread)
-        Title.Text = "Notifications (" .. #Library.NotificationHistory .. ")"
+        Title.Text = "Notifications (" .. #Library.NotificationHistory .. "/" .. Library.NotificationHistoryLimit .. ")"
         if Panel.Visible then RenderList() end
     end
     local function SetOpen(Value)
@@ -9197,7 +9391,6 @@ local function CreateNotificationHistoryUI(MainFrame, TopBar)
     end
     Listen(Button.Activated, function() SetOpen(not Panel.Visible) end)
     Listen(Close.Activated, function() SetOpen(false) end)
-    Listen(Clear.Activated, function() Library:ClearNotificationHistory() end)
     Listen(NotificationHistoryChanged.Event, Update)
     Listen(MainFrame:GetPropertyChangedSignal("Visible"), function()
         if not MainFrame.Visible then SetOpen(false) end
@@ -9221,6 +9414,76 @@ local function CreateNotificationHistoryUI(MainFrame, TopBar)
         if Library.NotificationHistoryButton == Button then Library.NotificationHistoryButton = nil end
     end)
     Update()
+end
+
+local function CreateInterfaceSettingsUI(Window, TopBar, SearchBox)
+    local SettingsTab
+    local Button = New("TextButton", {
+        Name = "InterfaceSettingsButton", Text = "S", TextSize = 17,
+        BackgroundColor3 = "MainColor", AnchorPoint = Vector2.new(1, 0.5),
+        Position = UDim2.new(1, -89, 0.5, 0), Size = UDim2.fromOffset(32, 32),
+        ZIndex = 1001, Parent = TopBar,
+    })
+    Library.InterfaceSettingsButton = Button
+    table.insert(Library.Corners, New("UICorner", { CornerRadius = UDim.new(0, 8), Parent = Button }))
+    New("UIStroke", { Color = "OutlineColor", Parent = Button })
+    Library:AddTooltip("Interface settings: animations and layout", nil, Button)
+    local Icon = Library:GetIcon("settings")
+    if Icon and Icon.Url then
+        Button.Text = ""
+        New("ImageLabel", {
+            Image = Icon.Url, ImageRectOffset = Icon.ImageRectOffset or Vector2.zero,
+            ImageRectSize = Icon.ImageRectSize or Vector2.zero, ImageColor3 = "FontColor",
+            Position = UDim2.fromOffset(7, 7), Size = UDim2.fromOffset(18, 18),
+            ZIndex = 1002, Parent = Button,
+        })
+    end
+    Library:GiveSignal(Button.Activated:Connect(function()
+        SearchBox.Text = ""
+        if not SettingsTab or SettingsTab.Destroyed then
+            local Name, Index = "Interface", 1
+            while Library.Tabs[Name] do Index += 1 Name = "Interface " .. Index end
+            SettingsTab = Window:AddTab({ Name = Name, Icon = "settings", Description = "Animations and layout" })
+            local AnimationGroup = SettingsTab:AddLeftGroupbox("Animations")
+            for _, Entry in ipairs({
+                { "ToggleWindow", "Window open / close" }, { "TabSwitch", "Tab transitions" },
+                { "Groupbox", "Group collapse" }, { "Dropdown", "Dropdown transitions" },
+                { "KeyPicker", "Key picker transitions" },
+            }) do
+                local Key = Entry[1]
+                AnimationGroup:AddCheckbox("ObsidianUI_Animation_" .. Key, {
+                    Text = Entry[2], Default = Library.Animations[Key] == true,
+                    Callback = function(Value)
+                        local Flags = table.clone(Library.Animations)
+                        Flags[Key] = Value
+                        Window:SetAnimations(Flags)
+                    end,
+                })
+            end
+            AnimationGroup:AddSlider("ObsidianUI_AnimationSpeed", {
+                Text = "Animation speed", Default = Library.AnimationSpeed,
+                Min = 0.25, Max = 3, Rounding = 2, Suffix = "x",
+                Callback = function(Value) Library:SetAnimationSpeed(Value) end,
+            })
+            AnimationGroup:AddDropdown("ObsidianUI_SwipeDirection", {
+                Text = "Tab transition direction", Values = { "left", "right", "top", "bottom" },
+                Default = Library.TabSwipeFrom,
+                Callback = function(Value) Window:SetAnimations(nil, nil, nil, Value) end,
+            })
+            local LayoutGroup = SettingsTab:AddRightGroupbox("Layout editor")
+            LayoutGroup:AddCheckbox("ObsidianUI_EditLayout", {
+                Text = "Edit layout", Default = Library.LayoutEditMode,
+                Callback = function(Value) Library:SetLayoutEditMode(Value) end,
+            })
+            LayoutGroup:AddLabel("Drag the :: handles to reorder tabs and groups. Groups can move between columns of the same tab.", true)
+            LayoutGroup:AddButton("Reset layout", function() Library:ResetLayout() end)
+            LayoutGroup:AddLabel("Layout changes apply to this session.", true)
+            local HistoryGroup = SettingsTab:AddRightGroupbox("Notification history")
+            HistoryGroup:AddLabel("Drag the history title to move it. Drag its bottom-right corner to resize it.", true)
+            HistoryGroup:AddLabel("After 50 entries, the next notification starts a new list.", true)
+        end
+        SettingsTab:Show()
+    end))
 end
 
 function Library:Notify(...)
@@ -9620,6 +9883,8 @@ function Library:CreateWindow(WindowInfo)
     )
     Library.TabSwipeOffset = math.max(1, WindowInfo.TabSwipeOffset or 26)
     Library.TabSwipeFrom = WindowInfo.TabSwipeFrom or "right"
+    Library.AnimationDurations.Tab = math.max(0, WindowInfo.TabTransitionTime or 0.22)
+    Library:SetAnimationSpeed(Library.AnimationSpeed)
 
     local IsDefaultSearchbarSize = WindowInfo.SearchbarSize == UDim2.fromScale(1, 1)
     local MainFrame
@@ -10166,14 +10431,10 @@ function Library:CreateWindow(WindowInfo)
         end
 
         if typeof(TabTransitionTime) == "number" then
-            local TweenInfo = TweenInfo.new(
-                math.max(0, TabTransitionTime or 0.22),
-                Enum.EasingStyle.Quad,
-                Enum.EasingDirection.Out
-            )
-
-            WindowInfo.TabTransitionInfo = TweenInfo
-            Library.TabTransitionInfo = TweenInfo
+            WindowInfo.TabTransitionTime = math.max(0, TabTransitionTime)
+            Library.AnimationDurations.Tab = WindowInfo.TabTransitionTime
+            Library:SetAnimationSpeed(Library.AnimationSpeed)
+            WindowInfo.TabTransitionInfo = Library.TabTransitionInfo
         end
 
         if typeof(TabSwipeOffset) == "number" then
@@ -10411,7 +10672,7 @@ function Library:CreateWindow(WindowInfo)
                     })
                     New("Frame", {
                         BackgroundTransparency = 1,
-                        LayoutOrder = 1,
+                        LayoutOrder = 1000000,
                         Parent = TabLeft,
                     })
                 end
@@ -10444,7 +10705,7 @@ function Library:CreateWindow(WindowInfo)
                     })
                     New("Frame", {
                         BackgroundTransparency = 1,
-                        LayoutOrder = 1,
+                        LayoutOrder = 1000000,
                         Parent = TabLeft,
                     })
                 end
@@ -10479,7 +10740,7 @@ function Library:CreateWindow(WindowInfo)
                     })
                     New("Frame", {
                         BackgroundTransparency = 1,
-                        LayoutOrder = 1,
+                        LayoutOrder = 1000000,
                         Parent = TabRight,
                     })
                 end
@@ -11045,6 +11306,10 @@ function Library:CreateWindow(WindowInfo)
                 table.insert(Tab.Tabboxes, Tabbox)
             end
 
+            if ParentObj.Type ~= "Groupbox" then
+                RegisterEditableLayout(BoxHolder, TabboxHolder, "Group", Info.Name or "Tabbox", { TabLeft, TabRight }, UDim2.new(1, -3, 0, 4))
+            end
+
             return Tabbox
         end
 
@@ -11404,6 +11669,7 @@ function Library:CreateWindow(WindowInfo)
 
             Groupbox:Resize()
             Tab.Groupboxes[Info.Name] = Groupbox
+            RegisterEditableLayout(BoxHolder, GroupboxTop, "Group", Info.Name, { TabLeft, TabRight })
 
             if Info.Visible == false then
                 Groupbox:Hide()
@@ -11580,6 +11846,7 @@ function Library:CreateWindow(WindowInfo)
         TabButton.MouseButton1Click:Connect(Tab.Show)
 
         Library.Tabs[Name] = Tab
+        RegisterEditableLayout(TabButton, TabButton, "Tab", Name, { Tabs }, UDim2.new(1, -2, 0, 8))
 
         return Tab
     end
@@ -11880,6 +12147,7 @@ function Library:CreateWindow(WindowInfo)
         setmetatable(Tab, BaseGroupbox)
 
         Library.Tabs[Name] = Tab
+        RegisterEditableLayout(TabButton, TabButton, "Tab", Name, { Tabs }, UDim2.new(1, -2, 0, 8))
 
         return Tab
     end
@@ -12470,6 +12738,7 @@ function Library:CreateWindow(WindowInfo)
                 end
             end)
         elseif not Library.Toggled then
+            Library:CancelLayoutDrag()
             TooltipLabel.Visible = false
 
             for _, Option in Library.Options do
@@ -12634,6 +12903,7 @@ function Library:CreateWindow(WindowInfo)
     end))
 
     Library.Window = Window
+    CreateInterfaceSettingsUI(Window, TopBar, SearchBox)
     return Window
 end
 
@@ -13837,6 +14107,8 @@ Library:GiveSignal(Teams.ChildRemoved:Connect(OnTeamChange))
 
 function Library:Unload()
     Library.Unloaded = true
+    Library:CancelLayoutDrag()
+    Library.LayoutEditMode = false
 
     --// Disconnect connections
     for Index = #Library.Signals, 1, -1 do
@@ -13904,6 +14176,8 @@ function Library:Unload()
     table.clear(Library.DraggableElements)
     table.clear(Library.KeybindToggles)
     table.clear(Library.DependencyBoxes)
+    table.clear(Library.EditableLayoutEntries)
+    Library.InterfaceSettingsButton = nil
 
     table.clear(TransparencyCache)
     table.clear(ActiveTabTweens)
