@@ -255,6 +255,10 @@ local Library = {
     ShowToggleFrameInKeybinds = true,
 
     NotifyOnError = false,
+    NotificationHistory = {},
+    NotificationHistoryLimit = 100,
+    NotificationHistoryUnread = 0,
+    NotificationHistoryOpen = false,
     ShowCustomCursor = true,
     ForceCheckbox = false,
 
@@ -1680,6 +1684,11 @@ function Library:MakeDraggable(UI: GuiObject, DragFrame: GuiObject, IgnoreToggle
 
     InputBegan = DragFrame.InputBegan:Connect(function(Input: InputObject)
         if not IsClickInput(Input) or IsMainWindow and Library.CantDragForced or Dragging then
+            return
+        end
+
+        if IsMainWindow and Library.NotificationHistoryButton
+            and Library:MouseIsOverFrame(Library.NotificationHistoryButton, Vector2.new(Input.Position.X, Input.Position.Y)) then
             return
         end
 
@@ -8998,6 +9007,222 @@ function Library:SetNotifySide(Side: string)
     end
 end
 
+-- Notification history stores text snapshots, independently of popup lifetime.
+local NotificationHistoryChanged = Instance.new("BindableEvent")
+local NotificationHistoryNextId = 0
+local NotificationHistoryButtonSpace = 40
+
+local function RecordNotificationHistory(Data)
+    if Library.Unloaded then return end
+
+    NotificationHistoryNextId += 1
+    local Entry = {
+        Id = NotificationHistoryNextId,
+        Timestamp = os.time(),
+        Title = Data.Title or "Notification",
+        Description = Data.Description or "",
+    }
+    table.insert(Library.NotificationHistory, Entry)
+
+    local Limit = math.clamp(math.floor(tonumber(Library.NotificationHistoryLimit) or 100), 1, 500)
+    while #Library.NotificationHistory > Limit do
+        table.remove(Library.NotificationHistory, 1)
+    end
+
+    if not Library.NotificationHistoryOpen then
+        Library.NotificationHistoryUnread = math.min(Library.NotificationHistoryUnread + 1, Limit)
+    end
+    NotificationHistoryChanged:Fire()
+end
+
+function Library:GetNotificationHistory()
+    local Result = {}
+    for Index, Entry in ipairs(Library.NotificationHistory) do
+        Result[Index] = table.clone(Entry)
+    end
+    return Result
+end
+
+function Library:ClearNotificationHistory()
+    table.clear(Library.NotificationHistory)
+    Library.NotificationHistoryUnread = 0
+    if not Library.Unloaded then NotificationHistoryChanged:Fire() end
+end
+
+Library:OnUnload(function()
+    NotificationHistoryChanged:Destroy()
+    table.clear(Library.NotificationHistory)
+    Library.NotificationHistoryUnread = 0
+    Library.NotificationHistoryOpen = false
+    Library.NotificationHistoryButton = nil
+end)
+
+local function CreateNotificationHistoryUI(MainFrame, TopBar)
+    local Connections = {}
+    local function Listen(Signal, Callback)
+        local Connection = Library:GiveSignal(Signal:Connect(Callback))
+        table.insert(Connections, Connection)
+        return Connection
+    end
+    local function Round(Object, Radius)
+        table.insert(Library.Corners, New("UICorner", {
+            CornerRadius = UDim.new(0, Radius), Parent = Object,
+        }))
+    end
+
+    local Button = New("TextButton", {
+        Name = "NotificationHistoryButton", Text = "H", TextSize = 17,
+        BackgroundColor3 = "MainColor", AnchorPoint = Vector2.new(1, 0.5),
+        Position = UDim2.new(1, -49, 0.5, 0), Size = UDim2.fromOffset(32, 32),
+        ZIndex = 1001, Parent = TopBar,
+    })
+    Round(Button, 8)
+    New("UIStroke", { Color = "OutlineColor", Parent = Button })
+    Library.NotificationHistoryButton = Button
+    Library:AddTooltip("Notification history", nil, Button)
+
+    local Icon = Library:GetIcon("history")
+    if Icon and Icon.Url then
+        Button.Text = ""
+        New("ImageLabel", {
+            Image = Icon.Url, ImageRectOffset = Icon.ImageRectOffset or Vector2.zero,
+            ImageRectSize = Icon.ImageRectSize or Vector2.zero, ImageColor3 = "FontColor",
+            Position = UDim2.fromOffset(7, 7), Size = UDim2.fromOffset(18, 18),
+            ZIndex = 1002, Parent = Button,
+        })
+    end
+    local Badge = New("TextLabel", {
+        BackgroundColor3 = "AccentColor", TextColor3 = "WhiteColor", Text = "",
+        TextSize = 10, AnchorPoint = Vector2.new(1, 0),
+        Position = UDim2.new(1, 4, 0, -4), Size = UDim2.fromOffset(20, 14),
+        Visible = false, ZIndex = 1003, Parent = Button,
+    })
+    Round(Badge, 7)
+
+    local Panel = New("TextButton", {
+        Name = "NotificationHistory", Text = "", Active = true,
+        BackgroundColor3 = "BackgroundColor", AnchorPoint = Vector2.new(1, 0),
+        Position = UDim2.new(1, -8, 0, 50), Size = UDim2.new(1, -16, 1, -78),
+        Visible = false, ClipsDescendants = true, ZIndex = 1010, Parent = MainFrame,
+    })
+    Round(Panel, 9)
+    New("UISizeConstraint", { MaxSize = Vector2.new(420, 420), Parent = Panel })
+    New("UIStroke", { Color = "OutlineColor", Parent = Panel })
+
+    local Title = New("TextLabel", {
+        BackgroundTransparency = 1, Text = "Notifications", TextSize = 14,
+        TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd,
+        Position = UDim2.fromOffset(12, 0), Size = UDim2.new(1, -112, 0, 40),
+        ZIndex = 1011, Parent = Panel,
+    })
+    local Clear = New("TextButton", {
+        BackgroundTransparency = 1, Text = "Clear", TextSize = 13,
+        Position = UDim2.new(1, -94, 0, 0), Size = UDim2.fromOffset(54, 40),
+        ZIndex = 1011, Parent = Panel,
+    })
+    local Close = New("TextButton", {
+        BackgroundTransparency = 1, Text = "x", TextSize = 17,
+        Position = UDim2.new(1, -36, 0, 0), Size = UDim2.fromOffset(30, 40),
+        ZIndex = 1011, Parent = Panel,
+    })
+    local List = New("ScrollingFrame", {
+        BackgroundTransparency = 1, CanvasSize = UDim2.fromOffset(0, 0),
+        AutomaticCanvasSize = Enum.AutomaticSize.Y, ScrollBarThickness = 4,
+        ScrollBarImageColor3 = "AccentColor", ScrollingDirection = Enum.ScrollingDirection.Y,
+        Position = UDim2.fromOffset(8, 42), Size = UDim2.new(1, -16, 1, -50),
+        ZIndex = 1011, Parent = Panel,
+    })
+    New("UIListLayout", { Padding = UDim.new(0, 6), Parent = List })
+    local Empty = New("TextLabel", {
+        BackgroundTransparency = 1, Text = "No notifications yet", TextSize = 13,
+        TextWrapped = true, Size = UDim2.new(1, -10, 0, 40),
+        ZIndex = 1012, Parent = List,
+    })
+    local Rows = {}
+    local function RenderList()
+        for _, Row in ipairs(Rows) do
+            TransparencyCache[Row] = nil
+            for _, Descendant in ipairs(Row:GetDescendants()) do
+                TransparencyCache[Descendant] = nil
+            end
+            Row:Destroy()
+        end
+        table.clear(Rows)
+        Empty.Visible = #Library.NotificationHistory == 0
+        for _, Entry in ipairs(Library.NotificationHistory) do
+            local Row = New("Frame", {
+                BackgroundColor3 = "MainColor", AutomaticSize = Enum.AutomaticSize.Y,
+                Size = UDim2.new(1, -10, 0, 0), LayoutOrder = -Entry.Id,
+                ZIndex = 1012, Parent = List,
+            })
+            -- Rows are rebuilt; do not retain their corners in Library.Corners.
+            New("UICorner", { CornerRadius = UDim.new(0, 5), Parent = Row })
+            New("UIPadding", {
+                PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8),
+                PaddingTop = UDim.new(0, 8), PaddingBottom = UDim.new(0, 8), Parent = Row,
+            })
+            New("UIListLayout", { Padding = UDim.new(0, 4), Parent = Row })
+            New("TextLabel", {
+                BackgroundTransparency = 1, AutomaticSize = Enum.AutomaticSize.Y,
+                Size = UDim2.new(1, 0, 0, 0), TextWrapped = true, TextSize = 13,
+                Text = "[" .. os.date("%H:%M:%S", Entry.Timestamp) .. "] " .. Entry.Title,
+                TextXAlignment = Enum.TextXAlignment.Left, LayoutOrder = 0,
+                ZIndex = 1013, Parent = Row,
+            })
+            New("TextLabel", {
+                BackgroundTransparency = 1, AutomaticSize = Enum.AutomaticSize.Y,
+                Size = UDim2.new(1, 0, 0, 0), TextWrapped = true, TextSize = 13,
+                Text = Entry.Description, TextXAlignment = Enum.TextXAlignment.Left,
+                LayoutOrder = 1, ZIndex = 1013, Parent = Row,
+            })
+            table.insert(Rows, Row)
+        end
+    end
+    local function Update()
+        local Unread = Library.NotificationHistoryUnread
+        Badge.Visible = Unread > 0
+        Badge.Text = if Unread > 99 then "99+" else tostring(Unread)
+        Title.Text = "Notifications (" .. #Library.NotificationHistory .. ")"
+        if Panel.Visible then RenderList() end
+    end
+    local function SetOpen(Value)
+        Value = Value and MainFrame.Visible and not Library.Unloaded
+        Panel.Visible = Value
+        Library.NotificationHistoryOpen = Value
+        if Value then
+            Library.NotificationHistoryUnread = 0
+            List.CanvasPosition = Vector2.zero
+        end
+        Update()
+    end
+    Listen(Button.Activated, function() SetOpen(not Panel.Visible) end)
+    Listen(Close.Activated, function() SetOpen(false) end)
+    Listen(Clear.Activated, function() Library:ClearNotificationHistory() end)
+    Listen(NotificationHistoryChanged.Event, Update)
+    Listen(MainFrame:GetPropertyChangedSignal("Visible"), function()
+        if not MainFrame.Visible then SetOpen(false) end
+    end)
+    Listen(UserInputService.InputBegan, function(Input)
+        if not Panel.Visible then return end
+        if Input.KeyCode == Enum.KeyCode.Escape then SetOpen(false) return end
+        if not IsClickInput(Input) then return end
+        local Position = Vector2.new(Input.Position.X, Input.Position.Y)
+        if not Library:MouseIsOverFrame(Panel, Position) and not Library:MouseIsOverFrame(Button, Position) then
+            SetOpen(false)
+        end
+    end)
+    MainFrame.Destroying:Once(function()
+        for _, Connection in ipairs(Connections) do
+            Connection:Disconnect()
+            local Index = table.find(Library.Signals, Connection)
+            if Index then table.remove(Library.Signals, Index) end
+        end
+        Library.NotificationHistoryOpen = false
+        if Library.NotificationHistoryButton == Button then Library.NotificationHistoryButton = nil end
+    end)
+    Update()
+end
+
 function Library:Notify(...)
     local Data = {}
     local Info = select(1, ...)
@@ -9027,6 +9252,8 @@ function Library:Notify(...)
         Data.Volume = select(4, ...) or 3
     end
     Data.Destroyed = false
+
+    RecordNotificationHistory(Data)
 
     local DeletedInstance = false
     local DeleteConnection = nil
@@ -9561,8 +9788,8 @@ function Library:CreateWindow(WindowInfo)
         RightWrapper = New("Frame", {
             AnchorPoint = Vector2.new(1, 0.5),
             BackgroundTransparency = 1,
-            Position = UDim2.new(1, -49, 0.5, 0),
-            Size = UDim2.new(1, -InitialLeftWidth - 57 - 1, 1, -16),
+            Position = UDim2.new(1, -49 - NotificationHistoryButtonSpace, 0.5, 0),
+            Size = UDim2.new(1, -InitialLeftWidth - 57 - 1 - NotificationHistoryButtonSpace, 1, -16),
             Parent = TopBar,
         })
 
@@ -9672,6 +9899,8 @@ function Library:CreateWindow(WindowInfo)
                 Parent = TopBar,
             })
         end
+
+        CreateNotificationHistoryUI(MainFrame, TopBar)
 
         --// Bottom Bar \\--
         BottomBackground = New("Frame", {
@@ -10005,7 +10234,7 @@ function Library:CreateWindow(WindowInfo)
         DividerLine.Position = UDim2.fromOffset(Width, 0)
 
         TitleHolder.Size = UDim2.new(0, Width, 1, 0)
-        RightWrapper.Size = UDim2.new(1, -Width - 57 - 1, 1, -16)
+        RightWrapper.Size = UDim2.new(1, -Width - 57 - 1 - NotificationHistoryButtonSpace, 1, -16)
         Tabs.Size = UDim2.new(0, Width, 1, -70)
         Container.Size = UDim2.new(1, -Width - 1, 1, -70)
 
